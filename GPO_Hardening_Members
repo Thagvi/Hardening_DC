@@ -1,0 +1,189 @@
+$ErrorActionPreference = "Stop"
+
+$GpoName = "Hardening_Members"
+$NetbiosPs1Name = "NetBios.ps1"
+$NetbiosCmdName = "NetBios.cmd"
+
+function Assert-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Lance PowerShell en administrateur."
+    }
+}
+
+function Ensure-Module {
+    param([string]$Name)
+    if (-not (Get-Module -ListAvailable -Name $Name)) {
+        throw "Module manquant : $Name"
+    }
+    Import-Module $Name -ErrorAction Stop
+}
+
+function Ensure-Gpo {
+    param([string]$Name)
+
+    $gpo = Get-GPO -Name $Name -ErrorAction SilentlyContinue
+    if (-not $gpo) {
+        $gpo = New-GPO -Name $Name
+        Write-Host "[OK] GPO créée : $Name"
+    }
+    else {
+        Write-Host "[OK] GPO existante réutilisée : $Name"
+    }
+
+    return $gpo
+}
+
+function Ensure-GpoLink {
+    param(
+        [string]$GpoName,
+        [string]$TargetDn
+    )
+
+    $inheritance = Get-GPInheritance -Target $TargetDn
+    $alreadyLinked = $false
+
+    foreach ($link in $inheritance.GpoLinks) {
+        if ($link.DisplayName -eq $GpoName) {
+            $alreadyLinked = $true
+            break
+        }
+    }
+
+    if (-not $alreadyLinked) {
+        New-GPLink -Name $GpoName -Target $TargetDn -LinkEnabled Yes | Out-Null
+        Write-Host "[OK] GPO liée à : $TargetDn"
+    }
+    else {
+        Write-Host "[OK] GPO déjà liée à : $TargetDn"
+    }
+}
+
+function Set-GpoDword {
+    param(
+        [string]$GpoName,
+        [string]$Key,
+        [string]$ValueName,
+        [int]$Value
+    )
+
+    Set-GPRegistryValue -Name $GpoName -Key $Key -ValueName $ValueName -Type DWord -Value $Value
+}
+
+function Configure-HardeningMembersGpo {
+    param([string]$GpoName)
+
+    Set-GpoDword -GpoName $GpoName `
+        -Key "HKLM\Software\Policies\Microsoft\Windows NT\DNSClient" `
+        -ValueName "EnableMulticast" `
+        -Value 0
+    Write-Host "[OK] LLMNR désactivé"
+
+    Set-GpoDword -GpoName $GpoName `
+        -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" `
+        -ValueName "LmCompatibilityLevel" `
+        -Value 5
+    Write-Host "[OK] NTLMv2 only"
+
+    Set-GpoDword -GpoName $GpoName `
+        -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0" `
+        -ValueName "RestrictReceivingNTLMTraffic" `
+        -Value 2
+    Write-Host "[OK] NTLM entrant bloqué"
+
+    Set-GpoDword -GpoName $GpoName `
+        -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0" `
+        -ValueName "RestrictSendingNTLMTraffic" `
+        -Value 2
+    Write-Host "[OK] NTLM sortant bloqué"
+
+    Set-GpoDword -GpoName $GpoName `
+        -Key "HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters" `
+        -ValueName "RequireSecuritySignature" `
+        -Value 1
+
+    Set-GpoDword -GpoName $GpoName `
+        -Key "HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters" `
+        -ValueName "EnableSecuritySignature" `
+        -Value 1
+    Write-Host "[OK] SMB signing client forcé"
+
+    Set-GpoDword -GpoName $GpoName `
+        -Key "HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters" `
+        -ValueName "RequireSecuritySignature" `
+        -Value 1
+
+    Set-GpoDword -GpoName $GpoName `
+        -Key "HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters" `
+        -ValueName "EnableSecuritySignature" `
+        -Value 1
+    Write-Host "[OK] SMB signing serveur forcé"
+}
+
+function Try-Deploy-NetbiosStartupScript {
+    param(
+        [string]$DomainFqdn,
+        [string]$GpoName
+    )
+
+    $sysvolPath = "C:\Windows\SYSVOL\sysvol\$DomainFqdn\scripts"
+    $ps1Path = Join-Path $sysvolPath $NetbiosPs1Name
+    $cmdPath = Join-Path $sysvolPath $NetbiosCmdName
+
+    if (-not (Test-Path $sysvolPath)) {
+        New-Item -Path $sysvolPath -ItemType Directory -Force | Out-Null
+    }
+
+    $ps1Content = @'
+$base = "HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces"
+Get-ChildItem $base | ForEach-Object {
+    New-ItemProperty -Path $_.PSPath -Name "NetbiosOptions" -Value 2 -PropertyType DWord -Force | Out-Null
+}
+'@
+
+    $cmdContent = @"
+@echo off
+powershell.exe -ExecutionPolicy Bypass -File "%~dp0$NetbiosPs1Name"
+exit /b 0
+"@
+
+    Set-Content -Path $ps1Path -Value $ps1Content -Encoding UTF8
+    Set-Content -Path $cmdPath -Value $cmdContent -Encoding ASCII
+
+    Write-Host "[OK] Scripts NetBIOS copiés dans SYSVOL"
+
+    if (Get-Command Set-GPStartupScript -ErrorAction SilentlyContinue) {
+        Set-GPStartupScript -GpoName $GpoName -ScriptName $NetbiosCmdName -Parameters "" -ErrorAction Stop
+        Write-Host "[OK] Startup script NetBIOS ajouté à la GPO"
+    }
+    else {
+        Write-Warning "Set-GPStartupScript indisponible."
+        Write-Warning "Ajoute manuellement dans la GPO le script Startup : $NetbiosCmdName"
+    }
+}
+
+# MAIN
+Assert-Admin
+Ensure-Module -Name "GroupPolicy"
+Ensure-Module -Name "ActiveDirectory"
+
+$domain = Get-ADDomain
+$domainFqdn = $domain.DNSRoot
+$domainDn = $domain.DistinguishedName
+
+Write-Host "========================================"
+Write-Host "Domaine détecté : $domainFqdn"
+Write-Host "DN du domaine   : $domainDn"
+Write-Host "GPO             : $GpoName"
+Write-Host "========================================"
+
+Ensure-Gpo -Name $GpoName | Out-Null
+Configure-HardeningMembersGpo -GpoName $GpoName
+Ensure-GpoLink -GpoName $GpoName -TargetDn $domainDn
+Try-Deploy-NetbiosStartupScript -DomainFqdn $domainFqdn -GpoName $GpoName
+
+Write-Host ""
+Write-Host "[OK] Terminé"
+Write-Host "Ajoute un filtrage manuel si besoin pour exclure les DC."
+Write-Host "Puis fais sur une machine membre : gpupdate /force"
